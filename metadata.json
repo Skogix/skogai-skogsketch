@@ -1,0 +1,6 @@
+{
+  "name": "InkSprint",
+  "description": "Fast-paced five-round ink-on-paper sketching game where live AI judges your strokes against 255 curated visual lookalike categories.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
