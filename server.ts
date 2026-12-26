@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_BASE_URL = 'https://ai.skogai.se';
 const DEFAULT_MODEL = 'ollama/qwen3.5:4b';
 const MAX_IMAGE_BYTES = 600_000;
+const BENCHMARK_TIMEOUT_MS = 60_000;
 
 interface RankedGuess {
   category: string;
@@ -120,6 +122,52 @@ function parseModelRankings(rawContent: string, candidates: string[]): { ranking
   };
 }
 
+// Measure schema compliance independently of the forgiving gameplay parser.
+// A recoverable fragment can still offer useful guesses without counting as valid JSON.
+function parseStrictRankings(rawContent: string, candidates: string[]): RankedGuess[] | null {
+  try {
+    const obj = JSON.parse(rawContent.trim()) as { rankings?: unknown } | null;
+    const list = obj?.rankings;
+    if (!Array.isArray(list) || list.length < 1 || list.length > Math.min(5, candidates.length)) return null;
+
+    const lookup = new Map(candidates.map((candidate) => [candidate.toLowerCase(), candidate]));
+    const seen = new Set<string>();
+    const rankings: RankedGuess[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || typeof item.label !== 'string' ||
+        typeof item.score !== 'number' || !Number.isInteger(item.score) || item.score < 0 || item.score > 99) {
+        return null;
+      }
+      const label = lookup.get(item.label.toLowerCase());
+      if (!label || seen.has(label)) return null;
+      seen.add(label);
+      rankings.push({ category: label, confidence: item.score });
+    }
+    return rankings.sort((a, b) => b.confidence - a.confidence);
+  } catch {
+    return null;
+  }
+}
+
+function readTokenCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function getBenchmarkConfig() {
+  const token = (process.env.LITELLM_BENCHMARK_TOKEN || '').trim();
+  const models = [...new Set((process.env.LITELLM_BENCHMARK_MODELS || '')
+    .split(',').map((model) => model.trim()).filter(Boolean))];
+  const apiKey = (process.env.LITELLM_API_KEY || '').trim();
+  return { token, models, apiKey, enabled: Boolean(token && models.length && apiKey) };
+}
+
+function matchesBenchmarkToken(provided: string | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  // Hash both sides to compare fixed-length buffers without exposing secret length.
+  const digest = (value: string) => createHash('sha256').update(value, 'utf8').digest();
+  return timingSafeEqual(digest(provided), digest(expected));
+}
+
 async function callLiteLLM(params: {
   baseUrl: string;
   apiKey: string;
@@ -127,7 +175,15 @@ async function callLiteLLM(params: {
   imageDataUrl: string;
   candidates: string[];
   difficulty: string;
-}): Promise<{ rankings: RankedGuess[]; note: string; model: string }> {
+  benchmarkTimeoutMs?: number;
+}): Promise<{
+  rankings: RankedGuess[];
+  note: string;
+  model: string;
+  validResponse: boolean;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}> {
   const { baseUrl, apiKey, model, imageDataUrl, candidates, difficulty } = params;
 
   const systemPrompt =
@@ -161,6 +217,9 @@ JSON format: {"observation":"short visual cue","rankings":[{"label":"apple","sco
     return payload;
   };
 
+  // A benchmark gets one bounded timeout shared by both attempts. Leave the
+  // existing per-attempt gameplay timeout untouched.
+  const benchmarkSignal = params.benchmarkTimeoutMs ? AbortSignal.timeout(params.benchmarkTimeoutMs) : undefined;
   const doFetch = async (includeReasoningEffort: boolean) => {
     return fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
@@ -169,7 +228,7 @@ JSON format: {"observation":"short visual cue","rankings":[{"label":"apple","sco
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(buildPayload(includeReasoningEffort)),
-      signal: AbortSignal.timeout(14000),
+      signal: benchmarkSignal ?? AbortSignal.timeout(14000),
     });
   };
 
@@ -191,14 +250,20 @@ JSON format: {"observation":"short visual cue","rankings":[{"label":"apple","sco
   const data = (await response.json()) as {
     model?: string;
     choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
   };
-  const content = data?.choices?.[0]?.message?.content || '';
+  const rawContent = data?.choices?.[0]?.message?.content;
+  const content = typeof rawContent === 'string' ? rawContent : '';
   const { rankings, note } = parseModelRankings(content, candidates);
+  const strictRankings = params.benchmarkTimeoutMs ? parseStrictRankings(content, candidates) : null;
 
   return {
-    rankings,
+    rankings: strictRankings ?? rankings,
     note,
     model: data.model || model,
+    validResponse: strictRankings !== null,
+    inputTokens: readTokenCount(data.usage?.prompt_tokens),
+    outputTokens: readTokenCount(data.usage?.completion_tokens),
   };
 }
 
@@ -295,6 +360,98 @@ async function startServer() {
         code: 'GATEWAY_ERROR',
         error: message,
       });
+    }
+  });
+
+  let benchmarkInFlight = false;
+
+  // Opt-in capability discovery: the secret remains server-side and is never returned.
+  app.get('/api/benchmark/status', (_req, res) => {
+    const config = getBenchmarkConfig();
+    res.set('Cache-Control', 'no-store').json({
+      enabled: config.enabled,
+      models: config.enabled ? config.models : [],
+    });
+  });
+
+  app.post('/api/benchmark/judge', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const config = getBenchmarkConfig();
+    if (!config.enabled) {
+      res.status(503).json({ code: 'BENCHMARK_DISABLED', error: 'Benchmark mode is not configured.' });
+      return;
+    }
+    if (!matchesBenchmarkToken(req.get('X-Benchmark-Token'), config.token)) {
+      res.status(401).json({ code: 'BENCHMARK_UNAUTHORIZED', error: 'A valid benchmark token is required.' });
+      return;
+    }
+
+    const body = req.body as {
+      model?: unknown;
+      imageDataUrl?: unknown;
+      candidates?: unknown;
+      difficulty?: unknown;
+    };
+    if (typeof body?.model !== 'string' || !config.models.includes(body.model)) {
+      res.status(400).json({ error: 'Model is not in the benchmark allowlist.' });
+      return;
+    }
+    if (typeof body.imageDataUrl !== 'string' || body.imageDataUrl.length > MAX_IMAGE_BYTES ||
+      (!body.imageDataUrl.startsWith('data:image/png;base64,') && !body.imageDataUrl.startsWith('data:image/jpeg;base64,'))) {
+      res.status(400).json({ error: 'Invalid or oversized canvas snapshot.' });
+      return;
+    }
+    if (!Array.isArray(body.candidates) || body.candidates.length < 2 || body.candidates.length > 30) {
+      res.status(400).json({ error: 'candidates must contain 2 to 30 unique category labels.' });
+      return;
+    }
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    for (const item of body.candidates) {
+      if (typeof item !== 'string') {
+        res.status(400).json({ error: 'Every candidate must be a string.' });
+        return;
+      }
+      const trimmed = item.trim();
+      if (!trimmed || trimmed.length > 60 || seen.has(trimmed.toLowerCase())) {
+        res.status(400).json({ error: 'Invalid or duplicate candidate label.' });
+        return;
+      }
+      seen.add(trimmed.toLowerCase());
+      candidates.push(trimmed);
+    }
+    if (body.difficulty !== 'easy' && body.difficulty !== 'medium' && body.difficulty !== 'hard') {
+      res.status(400).json({ error: 'difficulty must be easy, medium or hard.' });
+      return;
+    }
+    if (benchmarkInFlight) {
+      res.set('Retry-After', '1').status(429).json({ code: 'BENCHMARK_BUSY', error: 'A benchmark request is already in progress.' });
+      return;
+    }
+
+    benchmarkInFlight = true;
+    const startedAt = performance.now();
+    try {
+      const result = await callLiteLLM({
+        baseUrl: getSafeBaseUrl(),
+        apiKey: config.apiKey,
+        model: body.model,
+        imageDataUrl: body.imageDataUrl,
+        candidates,
+        difficulty: body.difficulty,
+        benchmarkTimeoutMs: BENCHMARK_TIMEOUT_MS,
+      });
+      res.json({ ...result, latencyMs: Math.round(performance.now() - startedAt) });
+    } catch (err) {
+      // Unlike gameplay, do not forward raw upstream errors (potentially containing credentials or prompts).
+      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      res.status(timedOut ? 504 : 502).json({
+        code: timedOut ? 'BENCHMARK_TIMEOUT' : 'GATEWAY_ERROR',
+        error: timedOut ? 'Benchmark inference timed out.' : 'Benchmark inference failed.',
+        latencyMs: Math.round(performance.now() - startedAt),
+      });
+    } finally {
+      benchmarkInFlight = false;
     }
   });
 
