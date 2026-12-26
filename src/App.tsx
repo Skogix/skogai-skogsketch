@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Clock, SkipForward, Volume2, VolumeX } from 'lucide-react';
 import { DrawingCanvas, type DrawingCanvasHandle } from './components/DrawingCanvas';
+import { BenchmarkLab } from './components/BenchmarkLab';
 import { RankedReadoutPanel } from './components/RankedReadoutPanel';
 import { TitleMenu } from './components/TitleMenu';
 import { SummaryScreen } from './components/SummaryScreen';
@@ -78,6 +79,8 @@ export default function App() {
 
   const [showCategoriesModal, setShowCategoriesModal] = useState(false);
   const [showRulesModal, setShowRulesModal] = useState(false);
+  const [benchmarkModels, setBenchmarkModels] = useState<string[]>([]);
+  const [showBenchmark, setShowBenchmark] = useState(false);
 
   // Match state
   const [targets, setTargets] = useState<CategoryEntry[]>([]);
@@ -123,6 +126,19 @@ export default function App() {
       })
       .catch(() => {
         // Ignore network check failures on mount
+      });
+    fetch('/api/benchmark/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.enabled === true && Array.isArray(data.models)) {
+          const models = data.models.filter((model: unknown): model is string =>
+            typeof model === 'string' && model.length > 0
+          );
+          setBenchmarkModels([...new Set<string>(models)]);
+        }
+      })
+      .catch(() => {
+        // Benchmark mode remains hidden when the opt-in endpoint is unavailable.
       });
     return () => {
       active = false;
@@ -502,6 +518,10 @@ export default function App() {
   const isLowTime = timeRemaining <= 5;
   const totalRunningScore = results.reduce((sum, r) => sum + r.scoreEarned, 0);
 
+  if (showBenchmark && benchmarkModels.length > 0) {
+    return <BenchmarkLab models={benchmarkModels} onBack={() => setShowBenchmark(false)} />;
+  }
+
   return (
     <div className="drafting-surface min-h-screen flex flex-col">
       {/* 3-Zone Top Bar Contract */}
@@ -585,14 +605,28 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1">
         {phase === 'TITLE_MENU' && (
-          <TitleMenu
-            difficulty={difficulty}
-            onSelectDifficulty={setDifficulty}
-            onStartGame={() => startNewGame()}
-            onOpenCategories={() => setShowCategoriesModal(true)}
-            stats={stats}
-            gatewayStatus={gatewayStatus}
-          />
+          <>
+            <TitleMenu
+              difficulty={difficulty}
+              onSelectDifficulty={setDifficulty}
+              onStartGame={() => startNewGame()}
+              onOpenCategories={() => setShowCategoriesModal(true)}
+              stats={stats}
+              gatewayStatus={gatewayStatus}
+            />
+            {benchmarkModels.length > 0 && (
+              <div className="mx-auto max-w-[1240px] px-6 pb-8 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setShowBenchmark(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+                >
+                  Benchmark Lab
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         {(phase === 'PLAYING' || phase === 'ROUND_HOLD') && currentTarget && (
